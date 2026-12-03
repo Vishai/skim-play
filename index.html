@@ -1384,6 +1384,10 @@ body.boardmode #felt { position: relative; }
 .felt-legend { pointer-events: none; user-select: none; width: min(100%, 92rem); margin: 0 auto; }
 body.house-acting .felt-legend, body.dragging .felt-legend { opacity: .6; }
 #launch.lp-on { display: block; padding: 0; min-height: 0; }
+/* on the wide table the Felt has a fixed share of the height: the two strips take theirs and the cards get the rest */
+body.boardwide #felt:has(.felt-legend) { display: flex; flex-direction: column; }
+body.boardwide #felt:has(.felt-legend) .felt-inner { flex: 1 1 auto; height: auto; min-height: 0; }
+body.boardwide #felt .felt-legend { flex: none; }
 
 /* ============================================================
    Theme pass 1: cards, palette and Heat.
@@ -13230,6 +13234,22 @@ function packLaunch() {
     <div class="ln-looks"><span>Look</span>${PACK_LOOKS.map(([id, nm]) => `<button data-launch-look="${id}" aria-pressed="${id === look}">${nm}</button>`).join('')}</div></div>`;
   el.classList.toggle('lp-on', !!html);
   el.hidden = false;
+}
+// A phone held sideways is laid out as a 1180-wide window, so it gets the wide table (House, Felt, Stashes on one screen,
+// the hand tucked below) scaled to its screen by the fit, in place of the narrow one-column table that is over twice its
+// height. Upright, and on anything bigger than a phone, the page is laid out at the device's own width.
+function phoneViewport() {
+  const m = document.querySelector('meta[name="viewport"]');
+  if (!m || typeof screen === 'undefined') return;
+  const phone = navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 600;
+  const land = screen.orientation && screen.orientation.type ? screen.orientation.type.indexOf('landscape') === 0 : window.matchMedia('(orientation: landscape)').matches;
+  const want = phone && land ? 'width=1180,viewport-fit=cover' : 'width=device-width,initial-scale=1,viewport-fit=cover';
+  if (m.getAttribute('content') !== want) m.setAttribute('content', want);
+}
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  phoneViewport();
+  window.addEventListener('orientationchange', () => { phoneViewport(); setTimeout(phoneViewport, 300); });
+  if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', phoneViewport);
 }
 function packBoot() {
   if (!PACK) return;
