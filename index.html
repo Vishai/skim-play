@@ -3443,6 +3443,8 @@ const RULE_DEFAULTS = {
   boardCasino: { cards: 3, coin: 1, marker: 2, tip: 1 }, // aces: steps added to a Cash's multiplier: holding Most Cards, holding Most Coin, The Marker in the Stash, The Tip in the Stash
   boardLevels: [50, 80, 120], // aces: the score to clear on each level
   boardLevelRounds: 8, // aces: rounds you get on each level
+  boardEndless: false, // aces: Endless. No levels, no targets and no round limit: the table runs until the House counts his Aces, and your score when he does is the result. When the Shoe runs out the played cards are shuffled back into it
+  boardEndlessHeat: 1, // aces, Endless: cards the dealer adds to his flips after each reshuffle of the Shoe (the House heats up as the table goes on)
   // ---- the Run (matches of the Aces table chained together; design/eval/run-sim). Inert unless boardRun ----
   boardRun: false,     // run: this table is one match of a run (the run itself is kept by the UI: see runNew and the functions after it)
   boardRunMatches: [50, 65, 80, 95, 110, 125], // run: the score to clear in each match
@@ -4765,7 +4767,21 @@ Game.prototype.boardDealerExtra = function () {
   if (!this.rules.boardDealerStackFlips || !this.rules.boardStackRipe) return 0;
   return Math.min(4, [...new Set(this.felt.filter((f) => f.stack).map((f) => f.stack))].reduce((n, V) => n + this.boardStackDraw(V), 0));
 };
-Game.prototype.boardDealerFlips = function () { return (this.boardAcesOn() ? this.rules.boardDealerCards : 1) + this.boardDealerExtra(); };
+Game.prototype.boardDealerFlips = function () { return (this.boardAcesOn() ? this.rules.boardDealerCards : 1) + this.boardDealerExtra() + this.boardEndlessHeat(); };
+// Endless: the dealer's added flips, one step for each time the Shoe has been reshuffled.
+Game.prototype.boardEndlessHeat = function () { return this.rules.boardEndless && this.boardAcesOn() ? (this.reshuffles || 0) * this.rules.boardEndlessHeat : 0; };
+// Endless: the Shoe is empty. Every card that has left play (the cleared Rake, the Muck, what you have Cashed) is shuffled
+// back into it; the Aces he has counted stay counted. Nothing to gather means the Shoe stays empty.
+Game.prototype.boardReshuffle = function () {
+  const all = (this.wash || []).slice(); this.wash = [];
+  for (const q of this.players) { all.push(...q.muck, ...q.scorePile); q.muck = []; q.scorePile = []; }
+  if (!all.length) return false;
+  this.shoe = shuffle(all, this.rng); this.reshuffles = (this.reshuffles || 0) + 1; this.shoeOut = false;
+  const heat = this.rules.boardEndlessHeat;
+  this.log(`The Shoe ran out: ${all.length} played cards are shuffled back into it.${heat ? ` The House heats up: the dealer now flips ${this.rules.boardDealerCards + this.boardEndlessHeat()} cards a turn.` : ''}`, 'sys');
+  this.toast(heat ? `Reshuffle: the dealer flips ${this.rules.boardDealerCards + this.boardEndlessHeat()}` : 'Reshuffle', 'sys');
+  return true;
+};
 // The Felt's places, left to right as the table draws them: a loose card is a place, and a whole stack is one place.
 Game.prototype.boardFeltPlaces = function () {
   const seen = new Set(), out = [];
@@ -4827,6 +4843,7 @@ Game.prototype.boardEyeTarget = function () {
 Game.prototype.boardFeltItems = function () { return this.felt.filter((f) => !f.stack).length + boardStackVals(this).length; };
 
 Game.prototype.boardDraw = function () {
+  if (!this.shoe.length && this.rules.boardEndless && this.boardAcesOn()) this.boardReshuffle();
   if (!this.shoe.length) { this.shoeOut = true; return null; }
   return this.shoe.pop();
 };
@@ -5124,9 +5141,9 @@ Game.prototype.boardAceCash = async function (p, si) {
   S.bonus = (S.bonus || 0) + B.sum; for (const k of ['cards', 'coin', 'marker', 'tip']) if (B[k]) S['b_' + k] = (S['b_' + k] || 0) + 1;
   st.cards = []; st.ripe = 1; st.stackUp = 0; st.watch = 0;
   const steps = [up ? `stacks +${up}` : '', B.cards ? `Most Cards +${B.cards}` : '', B.coin ? `Most Coin +${B.coin}` : '', B.marker ? `The Marker +${B.marker}` : '', B.tip ? `The Tip +${B.tip}` : ''].filter(Boolean);
-  this.log(`${p.name} cashes Stash ${stashNo(si)}: Haul ${loot} × ${B.sum + up ? `(${mult} + ${B.sum + up}: ${steps.join(', ')})` : mult} = ${v}. ${p.score} of ${this.target}.${aces.length ? ` ${aces.map(cardLabel).join(' and ')} go${aces.length === 1 ? 'es' : ''} back to the Felt: you can't take ${aces.length === 1 ? 'it' : 'them'} again this turn.` : ''}`, 'good');
+  this.log(`${p.name} cashes Stash ${stashNo(si)}: Haul ${loot} × ${B.sum + up ? `(${mult} + ${B.sum + up}: ${steps.join(', ')})` : mult} = ${v}. ${p.score}${this.rules.boardEndless ? '' : ' of ' + this.target}.${aces.length ? ` ${aces.map(cardLabel).join(' and ')} go${aces.length === 1 ? 'es' : ''} back to the Felt: you can't take ${aces.length === 1 ? 'it' : 'them'} again this turn.` : ''}`, 'good');
   this.toast(`Cashed ${v} points`, 'good');
-  if (p.score >= this.target) this.levelUp = true;
+  if (p.score >= this.target && !this.rules.boardEndless) this.levelUp = true;
   return v;
 };
 // Deal a level: your hand, the Felt, the Rake's lock, an Ace on the Felt, the pit boss's first card.
@@ -5140,7 +5157,7 @@ Game.prototype.boardDeal = function () {
     if (i >= 0) { const c = this.shoe.splice(i, 1)[0]; this.newLoose(c); this.log(`An Ace starts on the Felt: ${cardLabel(c)}.`, 'sys'); }
   }
   this.pitNext = this.boardDraw();
-  this.log(`Level ${this.level + 1} of ${R.boardLevels.length}: clear ${this.target} in ${R.boardLevelRounds} rounds. The House has counted ${this.house().banked.length} of ${R.boardAceCase} Aces.`, 'sys');
+  this.log(R.boardEndless ? `Endless: no levels and no last round. The table ends when the House counts ${R.boardAceCase} Aces.` : `Level ${this.level + 1} of ${R.boardLevels.length}: clear ${this.target} in ${R.boardLevelRounds} rounds. The House has counted ${this.house().banked.length} of ${R.boardAceCase} Aces.`, 'sys');
   if (this.pitNext) this.log(`The pit boss shows his next card: ${cardLabel(this.pitNext)}.`, 'sys');
 };
 // A level is cleared. The last one wins you the table (true). Otherwise every card but the Aces he has counted is
@@ -5181,13 +5198,13 @@ Game.prototype.boardInit = function () {
   if (this.boardAcesOn()) {
     const h = this.house();
     h.banked = []; h.soak = {}; this.wash = []; this.level = 0; this.lvRound0 = 1; this.lvLog = []; this.runScore = 0; this.levelUp = false;
-    this.target = this.rules.boardLevels[0]; this.verdict = null; this.leverRound = -1;
+    this.target = this.rules.boardEndless ? Infinity : this.rules.boardLevels[0]; this.verdict = null; this.leverRound = -1; this.reshuffles = 0;
   }
 };
 Game.prototype.boardSetup = async function () {
   const you = this.crew(), R = this.rules;
   if (this.boardAcesOn()) {
-    this.log(`The Aces table. ${R.boardLevels.length} levels: ${R.boardLevels.join(', ')}. The House wins if he counts ${R.boardAceCase} Aces.`, 'sys');
+    if (!R.boardEndless) this.log(`The Aces table. ${R.boardLevels.length} levels: ${R.boardLevels.join(', ')}. The House wins if he counts ${R.boardAceCase} Aces.`, 'sys');
     for (let k = 0, h = this.house(); k < Math.min(R.boardAceStart, R.boardAceCase - 1); k++) { const i = this.shoe.findIndex(boardAce); if (i < 0) break; h.banked.push(this.shoe.splice(i, 1)[0]); }
     this.boardDeal(); return;
   }
@@ -5226,7 +5243,7 @@ Game.prototype.boardUpkeep = function (p) {
   this.lastTurn = R.boardEnd === 'shoe' ? !this.shoe.length || this.round >= 40 : this.round >= R.boardRounds;
   if (this.boardAcesOn()) {
     // a level lasts boardLevelRounds rounds, or until the Shoe is empty
-    this.lastTurn = this.boardLvRound() >= R.boardLevelRounds || !this.shoe.length;
+    this.lastTurn = !R.boardEndless && (this.boardLvRound() >= R.boardLevelRounds || !this.shoe.length);
     if (this.lastTurn) { this.log(`${this.shoe.length ? `Round ${this.boardLvRound()} of ${R.boardLevelRounds}` : 'The Shoe is empty'}: this is your last turn on this level. Reach ${this.target} or the House takes the table.`, 'sys'); this.toast('Last turn', 'sys'); }
   } else if (this.lastTurn) { this.log(R.boardEnd === 'shoe' ? 'The Shoe is empty: this is your last turn. There is no House turn after it.' : `Round ${this.round}: this is your last turn. There is no House turn after it.`, 'sys'); this.toast('Last turn', 'sys'); }
 };
@@ -6074,7 +6091,7 @@ Game.prototype.boardFinish = function () {
     const V = this.verdict;
     this.won = V.who === 'you'; this.marksHit = this.won ? 3 : 0;
     this.winner = this.won ? you : h; this.ranked = this.won ? [you, h] : [h, you];
-    this.log(V.why === 'levels' ? `You cleared all ${R.boardLevels.length} levels. You win the table.` : V.why === 'aces' ? `The House counted ${R.boardAceCase} Aces on level ${this.level + 1}. The House wins the table.` : `Level ${this.level + 1} ended at ${you.score} of ${this.target}. The House wins the table.`, 'sys');
+    this.log(R.boardEndless ? `The House counted ${R.boardAceCase} Aces in round ${this.round}. Your table ends at ${you.score}.` : V.why === 'levels' ? `You cleared all ${R.boardLevels.length} levels. You win the table.` : V.why === 'aces' ? `The House counted ${R.boardAceCase} Aces on level ${this.level + 1}. The House wins the table.` : `Level ${this.level + 1} ended at ${you.score} of ${this.target}. The House wins the table.`, 'sys');
     if (this.hooks.gameOver) this.hooks.gameOver(this);
     return;
   }
@@ -12060,7 +12077,7 @@ function feltLegendHTML(at) {
   if (!R || !R.board || !g.boardAcesOn || !g.boardAcesOn()) return '';
   if (typeof SKIM_TABLE === 'undefined' || !SKIM_TABLE.feltLegend) return '';
   const lines = at === 'bottom'
-    ? ['Cash pays Haul × multiplier', 'An Ace opens the Cash'].concat(R.boardStackRipe ? ['Stacks ripen on the Felt'] : [])
+    ? ['Cash pays Haul × multiplier', 'An Ace opens the Cash'].concat(PACK && scoreBest(scoreKind(g), 3).length ? ['Best ' + scoreBest(scoreKind(g), 3).join(' · ')] : R.boardStackRipe ? ['Stacks ripen on the Felt'] : [])
     : (R.boardHaulPoints ? ['1 to 7 pays 2', '8 to 10 pays 1', 'Faces pay 0'] : ['Every card pays 1']);
   return `<div class="felt-legend" data-at="${at}">${SKIM_TABLE.feltLegend({ look: THEME.cur === 'b' ? 'all-star' : 'jewel-box', lines: lines.map((t) => t.toUpperCase()), at })}</div>`;
 }
@@ -12618,6 +12635,7 @@ function boardBadgesHTML() {
 }
 // Your side of the Aces table: the level's score and what is left of it, the level you are on, and the badges.
 function boardLevelHTML(p) {
+  if (UI.g.rules.boardEndless) return boardEndlessHTML(p);
   const g = UI.g, R = g.rules, pv = boardPV().score || 0, T = g.target || 1, pct = (v) => Math.max(0, Math.min(100, Math.round(100 * v / T)));
   if (typeof SKIM_TABLE !== 'undefined' && SKIM_TABLE.meter && THEME.cur !== 'classic') {
     // the themed looks draw the meter and the two badges themselves (look/table); each is parked in THEME.parts for its <skim-part>
@@ -12739,16 +12757,33 @@ function boardLevelPlaque(g, rec) {
     m.querySelector('[data-a="go"]').addEventListener('click', () => { closeModal(); res(); });
   });
 }
+// Endless has no level to clear, so the meter runs to the score to beat: this device's best Endless table, or the next
+// hundred once that is passed (or there is none yet).
+function boardEndlessHTML(p) {
+  const g = UI.g, R = g.rules, pv = boardPV().score || 0, best = scoreBest('endless', 1)[0] || 0;
+  const T = best > p.score ? best : (Math.floor(p.score / 100) + 1) * 100, pct = Math.max(0, Math.min(100, Math.round(100 * p.score / T)));
+  const cap = `Endless · ${best > p.score ? `best <b>${best}</b>` : best ? `past your best of ${best}` : `next mark <b>${T}</b>`} · the dealer flips ${R.boardDealerCards + g.boardEndlessHeat()}${pv ? ` · <em class="pv lv-pv">this Cash +${pv}</em>` : ''}`;
+  const title = `Endless: no levels and no last round. The table ends when the House counts ${R.boardAceCase} Aces. Each time the Shoe runs out it is reshuffled and the dealer flips one more card.`;
+  if (typeof SKIM_TABLE !== 'undefined' && SKIM_TABLE.meter && THEME.cur !== 'classic') {
+    const look = THEME.cur === 'b' ? 'all-star' : 'jewel-box', L = g.boardLead(), C = R.boardCasino, side = (w) => (w === 'you' ? 'me' : w === 'house' ? 'house' : 'none');
+    THEME.parts['lv:meter'] = { look, score: p.score, target: T, level: 1, levels: 1 };
+    THEME.parts['lv:cards'] = { look, kind: 'cards', side: side(L.cards), me: L.you.cards, house: L.house.cards, value: C.cards };
+    THEME.parts['lv:coin'] = { look, kind: 'coin', side: side(L.coin), me: L.you.coin, house: L.house.coin, value: C.coin };
+    return `<div class="bscore blevel themed endless" title="${esc(title)}"><skim-part class="lv-meter" data-kind="meter" data-key="lv:meter"></skim-part><span class="lv-cap">${cap}</span></div>`;
+  }
+  return `<div class="bscore blevel endless" title="${esc(title)}"><span class="lv-s"><b>${p.score}</b>${pv ? `<em class="pv">+${pv}</em>` : ''}<small>of ${T}</small></span><span class="lv-bar"><i style="width:${pct}%"></i></span><span class="lv-cap">${cap}</span></div>`;
+}
 function boardAcesOver(g) {
   const you = g.crew(), h = g.house(), R = g.rules, S = g.boardStats, V = g.verdict || { who: 'house', why: 'short' };
   const row = (k, v) => `<tr><td>${k}</td><td class="num">${v}</td></tr>`;
-  const title = V.why === 'levels' ? `You cleared all ${R.boardLevels.length} levels. You win the table.` : V.why === 'aces' ? `The House counted ${R.boardAceSuits ? 'an Ace of each suit' : R.boardAceCase + ' Aces'}. The House wins the table.` : `Level ${g.level + 1} ended at ${you.score} of ${g.target}. The House wins the table.`;
-  const lv = R.boardLevels.map((t, i) => { const d = g.lvLog[i]; return `<span class="lv-pip${d ? ' done' : i === g.level && !g.won ? ' lost' : ''}" title="${d ? `Cleared with ${d.score} in ${plural(d.rounds, 'round')}.` : i === g.level && !g.won ? `Reached ${you.score}.` : 'Not played.'}"><small>Level ${i + 1}</small><b>${d ? d.score : i === g.level && !g.won ? you.score : '–'}</b><em>of ${t}</em></span>`; }).join('');
+  const sv = scoreSave(g), top = scoreBook()[scoreKind(g)].slice(0, 3);
+  const title = R.boardEndless ? `The House counted his fourth Ace. Your table ends at ${you.score}.${sv && sv.rank === 1 ? ' A new best.' : ''}` : V.why === 'levels' ? `You cleared all ${R.boardLevels.length} levels. You win the table.` : V.why === 'aces' ? `The House counted ${R.boardAceSuits ? 'an Ace of each suit' : R.boardAceCase + ' Aces'}. The House wins the table.` : `Level ${g.level + 1} ended at ${you.score} of ${g.target}. The House wins the table.`;
+  const lv = R.boardEndless ? (top.length ? top : [{ s: you.score }]).map((e, i) => `<span class="lv-pip${sv && sv.rank === i + 1 ? ' done' : ''}"><small>${['Best', 'Second', 'Third'][i]}</small><b>${e.s}</b><em>${e.r ? plural(e.r, 'round') : ''}</em></span>`).join('') : R.boardLevels.map((t, i) => { const d = g.lvLog[i]; return `<span class="lv-pip${d ? ' done' : i === g.level && !g.won ? ' lost' : ''}" title="${d ? `Cleared with ${d.score} in ${plural(d.rounds, 'round')}.` : i === g.level && !g.won ? `Reached ${you.score}.` : 'Not played.'}"><small>Level ${i + 1}</small><b>${d ? d.score : i === g.level && !g.won ? you.score : '–'}</b><em>of ${t}</em></span>`; }).join('');
   const his = Array.from({ length: R.boardAceCase }, (_, i) => `<span class="frame his ace${h.banked[i] ? ' full' : ''}">${h.banked[i] ? cardFace(h.banked[i], 'sm') : ACE_IC}</span>`).join('');
-  const m = openModal(`<h3 class="go-title ${V.who === 'you' ? 'won' : 'lost'}">${title}</h3>
-    <div class="go-frames"><div><small>Your levels</small><div class="lv-pips">${lv}</div></div><div><small>Aces the House counted</small><div class="bframes big">${his}</div></div></div>
+  const m = openModal(`<h3 class="go-title ${V.who === 'you' || (R.boardEndless && sv && sv.rank === 1) ? 'won' : 'lost'}">${title}</h3>
+    <div class="go-frames"><div><small>${R.boardEndless ? 'Best Endless tables on this device' : 'Your levels'}</small><div class="lv-pips">${lv}</div></div><div><small>Aces the House counted</small><div class="bframes big">${his}</div></div></div>
     <div class="tablewrap"><table class="results"><tbody>
-      ${row('Points scored, all levels', g.runScore)}${row('Cash-outs (biggest)', `${S.cashes} (${S.maxCash})`)}${row('Casino steps added to your Cashes', S.bonus || 0)}
+      ${row(R.boardEndless ? `Points scored in ${plural(g.round, 'round')}` : 'Points scored, all levels', g.runScore)}${R.boardEndless ? row('Times the Shoe was reshuffled', g.reshuffles || 0) : sv && sv.rank ? row('Place among your tables on this device', sv.rank) : ''}${row('Cash-outs (biggest)', `${S.cashes} (${S.maxCash})`)}${row('Casino steps added to your Cashes', S.bonus || 0)}
       ${row('Jobs on the Rake (exact / over)', `${S.runs} (${S.exact} / ${S.over})`)}${row('Aces taken back', S.acesBack || 0)}${row('Aces the dealer picked up', S.dealerAces || 0)}
       ${row('Cards the pit boss took', S.pitCards)}${row('Extra cards he played for Aces you held', S.watchCards || 0)}${row('Lock tests (broken)', `${S.lockTests} (${S.locksBroken})`)}${row('Lever pulls', S.shuffles || 0)}
     </tbody></table></div>
@@ -12840,7 +12875,7 @@ function boardStatus() {
   }
   if (acesOn()) {
     const h = g.house(), soak = g.boardSoak();
-    return `<div class="boardstatus frames acestatus">${boardLevelHTML(you)}</div><div class="boardstatus frames acesline"><span class="bl-shoe">${R.boardRunAt ? `Match ${R.boardRunAt.n} of ${R.boardRunAt.of}${R.boardRunAt.boss ? ' · Boss' : ''}` : `Level ${g.level + 1} of ${R.boardLevels.length}`} · Round ${g.boardLvRound()} of ${R.boardLevelRounds} · Shoe <b>${g.shoe.length}</b></span></div><p class="threat sr-only" aria-live="polite">Score ${you.score} of ${g.target}. The House has counted ${h.banked.length} of ${R.boardAceCase} Aces${soak.length ? `, and ${plural(soak.length, 'Ace')} lie${soak.length === 1 ? 's' : ''} in the Rake` : ''}. ${boardThreat()}</p>`;
+    return `<div class="boardstatus frames acestatus">${boardLevelHTML(you)}</div><div class="boardstatus frames acesline"><span class="bl-shoe">${R.boardRunAt ? `Match ${R.boardRunAt.n} of ${R.boardRunAt.of}${R.boardRunAt.boss ? ' · Boss' : ''}` : R.boardEndless ? 'Endless' : `Level ${g.level + 1} of ${R.boardLevels.length}`} · Round ${R.boardEndless ? g.round : `${g.boardLvRound()} of ${R.boardLevelRounds}`} · Shoe <b>${g.shoe.length}</b>${R.boardEndless && g.reshuffles ? ` · reshuffled ${g.reshuffles}×` : ''}</span></div><p class="threat sr-only" aria-live="polite">Score ${you.score}${R.boardEndless ? '' : ' of ' + g.target}. The House has counted ${h.banked.length} of ${R.boardAceCase} Aces${soak.length ? `, and ${plural(soak.length, 'Ace')} lie${soak.length === 1 ? 's' : ''} in the Rake` : ''}. ${boardThreat()}</p>`;
   }
   const lamps = R.boardEnd === 'shoe'
     ? `<span class="bl-shoe" title="The table closes after the first of your turns that starts with the Shoe empty.">Round ${g.round} · Shoe <b>${g.shoe.length}</b></span>`
@@ -13216,14 +13251,30 @@ const PACK_OPTS = { mode: 'board-aces', acelevels: 'v021', acepit: '3', acehaul:
   acehand: 'end', acepitch: 'off', aceover: 'off', acehome: 'off', acebreak: 'wear', acechip: 'on', acejobcut: '0', acecase: '4', acedealer: '2', acewatch: '1', acefaces: 'on', acesuits: 'any',
   boardbolt: 'rake', boardadv: 'off', boardstacks: 'on', boardshield: 'off', boardwear: '0', boardpit: 'lever' };
 const PACK_LOOKS = [['b', 'All-Star'], ['c', 'Velvet & Lamplight']];
+// The score book: the best tables played on this device, kept apart for the level game and for Endless.
+const SCORE_KEY = 'skim-scores', SCORE_KEEP = 10;
+function scoreBook() { try { const b = JSON.parse(localStorage.getItem(SCORE_KEY) || '{}'); return { levels: Array.isArray(b.levels) ? b.levels : [], endless: Array.isArray(b.endless) ? b.endless : [] }; } catch (e) { return { levels: [], endless: [] }; } }
+function scoreKind(g) { return g && g.rules.boardEndless ? 'endless' : 'levels'; }
+function scoreOf(g) { return g.rules.boardEndless ? g.crew().score : g.runScore || 0; }
+function scoreBest(kind, n) { return scoreBook()[kind].slice(0, n || 3).map((e) => e.s); }
+// Called once when a table ends. Returns { score, rank } (rank 1 = a new best; 0 = not in the book).
+function scoreSave(g) {
+  if (!PACK || !g || !g.boardAcesOn || !g.boardAcesOn() || g.rules.boardRun) return null;
+  if (g.scoreSaved) return g.scoreSaved;
+  const kind = scoreKind(g), s = scoreOf(g), b = scoreBook(), e = { s, d: new Date().toISOString().slice(0, 10), r: g.round, w: g.won ? 1 : 0 };
+  let rank = 0;
+  if (s > 0) { b[kind].push(e); b[kind].sort((x, y) => y.s - x.s); rank = b[kind].indexOf(e) + 1; b[kind] = b[kind].slice(0, SCORE_KEEP); if (rank > SCORE_KEEP) rank = 0; try { localStorage.setItem(SCORE_KEY, JSON.stringify(b)); } catch (er) {} }
+  return (g.scoreSaved = { score: s, rank, kind });
+}
 function packSet() { if (!PACK) return; for (const id of Object.keys(PACK_OPTS)) { const e = $('#' + id); if (e) e.value = PACK_OPTS[id]; } UI.strict = false; document.body.classList.remove('advanced'); }
 function packLaunch() {
   let el = $('#launch');
   if (!el) { el = document.createElement('section'); el.id = 'launch'; $('#intro').after(el); }
-  const g = UI.g, res = g && g.over && g.verdict ? (g.verdict.who === 'you' ? 'You cleared all 3 levels.' : g.verdict.why === 'aces' ? 'The House counted his fourth Ace and took the table.' : 'The House took the table: a level ended short.') : '';
+  const g = UI.g, sv = g && g.over ? scoreSave(g) : null, res = g && g.over && g.verdict ? (g.rules.boardEndless ? `Endless: the House counted his fourth Ace at ${g.crew().score}.${sv && sv.rank === 1 ? ' A new best.' : ''}` : g.verdict.who === 'you' ? 'You cleared all 3 levels.' : g.verdict.why === 'aces' ? 'The House counted his fourth Ace and took the table.' : 'The House took the table: a level ended short.') : '';
+  const bl = scoreBest('levels', 1)[0], be = scoreBest('endless', 1)[0], tag = bl || be ? 'Best' + (bl ? ` · the three levels ${bl}` : '') + (be ? ` · Endless ${be}` : '') : '';
   const look = THEME.cur === 'b' ? 'b' : 'c', lv = ACE_LEVELS[PACK_OPTS.acelevels];
   let html = null;
-  try { if (typeof SKIM_LAUNCH !== 'undefined' && SKIM_LAUNCH.html) html = SKIM_LAUNCH.html({ look, version: PACK.version, result: res ? { text: res, tone: g.verdict.who === 'you' ? 'good' : 'bad' } : null }); } catch (e) { html = null; }
+  try { if (typeof SKIM_LAUNCH !== 'undefined' && SKIM_LAUNCH.html) html = SKIM_LAUNCH.html({ look, version: PACK.version, tagline: tag, result: res ? { text: res, tone: g.verdict.who === 'you' || (sv && sv.rank === 1) ? 'good' : g.rules.boardEndless ? 'plain' : 'bad' } : null }); } catch (e) { html = null; }
   // the stand-in page, until the art team's launch page is in: the same controls, by the same attributes
   el.innerHTML = html || `<div class="ln" data-look="${look}">
     <p class="ln-kick">Port Ninefold · the casino barge</p>
@@ -13233,6 +13284,9 @@ function packLaunch() {
     <div class="ln-acts"><button class="ln-play" data-launch="play">Play</button><button data-launch="learn">Learn to play</button><button data-launch="rules">Rules</button></div>
     <div class="ln-looks"><span>Look</span>${PACK_LOOKS.map(([id, nm]) => `<button data-launch-look="${id}" aria-pressed="${id === look}">${nm}</button>`).join('')}</div></div>`;
   el.classList.toggle('lp-on', !!html);
+  // Endless sits beside Learn to play and Rules, drawn as one of them
+  { const more = el.querySelector('.lp-more, .ln-acts'), like = more && more.querySelector('[data-launch="learn"]');
+    if (more && like && !more.querySelector('[data-launch="endless"]')) { const b = like.cloneNode(false); b.dataset.launch = 'endless'; b.textContent = 'Endless'; b.title = 'No levels and no last round: play until the House counts his fourth Ace.'; more.insertBefore(b, like); } }
   el.hidden = false;
 }
 // A phone held sideways is laid out as a 1180-wide window, so it gets the wide table (House, Felt, Stashes on one screen,
@@ -13262,9 +13316,10 @@ function packBoot() {
     const b = e.target.closest && e.target.closest('#launch [data-launch], #launch [data-launch-look]');
     if (!b) return;
     if (b.dataset.launchLook) { themeApply(b.dataset.launchLook, () => { render(); }); document.querySelectorAll('[data-theme-pick]').forEach((sl) => { sl.value = THEME.cur; }); packLaunch(); return; }
-    if (b.dataset.launch === 'play') startGame(1);
+    if (b.dataset.launch === 'play') { UI.endless = false; startGame(1); }
+    else if (b.dataset.launch === 'endless') { UI.endless = true; startGame(1); }
     else if (b.dataset.launch === 'rules') toggleRules(true);
-    else if (b.dataset.launch === 'learn') { packSet(); if (typeof lessonMenu === 'function') lessonMenu(); }
+    else if (b.dataset.launch === 'learn') { UI.endless = false; packSet(); if (typeof lessonMenu === 'function') lessonMenu(); }
   });
   $('#intro').hidden = true;
   packLaunch();
@@ -13301,6 +13356,7 @@ async function dealGame(mode, nOpp, rules) {
   UI.activeStash = 0;
   UI.seenFelt = new Set();
   Tut.on = false; coachRender();
+  if (PACK && UI.endless && rules) rules.boardEndless = true;
   const g = new Game({ seed, players, hooks: gameHooks(), mode, rules });
   UI.g = g;
   render();
